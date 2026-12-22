@@ -4,7 +4,7 @@ const assert = require('assert');
 const fs = require('fs');
 const vm = require('vm');
 const source = fs.readFileSync('_direct_engine.js', 'utf8');
-const CHOICE_HELPERS = ['choiceText', 'choiceIdSuffix', 'choiceTime'];
+const CHOICE_HELPERS = ['choiceText', 'choiceIdSuffix', 'choiceTime', 'chooseProviderAccount'];
 
 function extract(name) {
   const match = new RegExp('(?:async\\s+)?function\\s+' + name + '\\s*\\([^)]*\\)\\s*\\{').exec(source);
@@ -46,7 +46,7 @@ function load(names) {
   const context = {
     Date, Number, String, Object, Array, Promise, JSON, Set, Map,
     assert: (ok, code, stage) => { if (!ok) throw failure(code, stage); },
-    failure, fields, success, active: () => {}, reportDiagnostic: () => {},
+    failure, fields, success, emitDirectEvent: () => '', active: () => {}, reportDiagnostic: () => {},
     setBrowserNotice: (attempt, text) => { attempt.browserNotice = text; },
     cancelFlow: () => false, attempt: null
   };
@@ -71,12 +71,94 @@ function vivoValue(accounts) {
     extraData: {minor: false, forceNative: false}, extraInfo: 'EXTRA'};
 }
 
+function modalFixture() {
+  const {api, context} = load([...CHOICE_HELPERS, 'chooseAccount', 'dismissAccountChoice', 'accountChoiceCancelled']);
+  const listeners = new Map();
+  const window = {addEventListener: (event, callback) => listeners.set(event, callback),
+    removeEventListener: event => listeners.delete(event)};
+  class Element {
+    constructor(tag) { this.tag = tag; this.children = []; this.handlers = {}; this.attributes = {}; }
+    setAttribute(key, value) { this.attributes[key] = value; }
+    addEventListener(key, callback) { this.handlers[key] = callback; }
+    append(...nodes) { for (const node of nodes) { node.parent = this; this.children.push(node); } }
+    attachShadow(init) { assert.strictEqual(init.mode, 'closed'); return this.root = new Element('shadow'); }
+    remove() { this.parent.children = this.parent.children.filter(node => node !== this); }
+    focus() { if (modalRoot()) modalRoot().activeElement = this; else document.activeElement = this; }
+  }
+  const document = {body: new Element('body'), activeElement: new Element('opener'),
+    createElement: tag => new Element(tag)};
+  const modalRoot = () => document.body.children[0]?.root;
+  let hiddenQr = 0;
+  Object.assign(context, {window, document, hideQR: () => { hiddenQr++; }});
+  const find = (className, node = modalRoot()) => {
+    if (node?.className === className) return node;
+    for (const child of node?.children || []) { const match = find(className, child); if (match) return match; }
+    return null;
+  };
+  const key = value => listeners.get('keydown')?.({key: value, preventDefault() {}, stopPropagation() {}});
+  return {api, document, modalRoot, find, key, get hiddenQr() { return hiddenQr; }, listeners};
+}
+
 async function main() {
+  {
+    const fixture = modalFixture();
+    const opener = fixture.document.activeElement;
+    const spec = {accounts: [{id: 'ONE', name: '大号'}, {id: 'TWO', name: '<小号>'}]};
+    const pending = fixture.api.chooseAccount({}, spec);
+    const list = fixture.find('list');
+    const action = fixture.find('primary');
+    assert.strictEqual(fixture.find('panel').attributes['aria-modal'], 'true');
+    assert.strictEqual(fixture.hiddenQr, 1, 'the chooser replaces the scan surface');
+    assert.strictEqual(action.disabled, true, 'opening the picker selects no account by default');
+    assert.strictEqual(fixture.modalRoot().activeElement, list.children[0]);
+    fixture.key('ArrowDown');
+    assert.strictEqual(fixture.modalRoot().activeElement, list.children[1]);
+    assert.strictEqual(list.children[1].children[0].children[0].textContent, '<小号>');
+    list.children[1].handlers.click();
+    assert.strictEqual(action.disabled, false);
+    action.handlers.click();
+    assert.strictEqual(await pending, 'TWO');
+    assert.strictEqual(fixture.modalRoot(), undefined);
+    assert.strictEqual(fixture.listeners.size, 0);
+    assert.strictEqual(fixture.document.activeElement, opener);
+
+    const cancelled = fixture.api.chooseAccount({}, spec);
+    fixture.key('Escape');
+    await assert.rejects(cancelled, error => error.code === 'LOGIN_CANCELLED');
+    assert.strictEqual(fixture.modalRoot(), undefined);
+    assert.strictEqual(fixture.listeners.size, 0);
+  }
+
   {
     const {api} = load([...CHOICE_HELPERS, 'chooseAccount']);
     const id = await api.chooseAccount({clientToken: 'a'.repeat(32)},
       {accounts: [{id: 'ONLY-SAFE', name: '唯一角色'}]});
     assert.strictEqual(id, 'ONLY-SAFE', 'one usable account must auto-select');
+  }
+
+  {
+    const {api, context} = load(CHOICE_HELPERS);
+    const one = {id: 'ONE', name: '大号'}, two = {id: 'TWO', name: '小号'};
+    const spec = {parentId: 'PARENT', parentName: '主账号', accounts: [one, one, two]};
+    const a = {targetSubaccount: true};
+    context.chooseAccount = () => assert.fail('shortcut must not open the generic picker');
+    context.emitDirectEvent = event => {
+      assert.strictEqual(event.type, 'account-choice-target');
+      assert.strictEqual(event.parentId, 'PARENT');
+      assert.deepStrictEqual(Array.from(event.ids), ['ONE', 'TWO']);
+      return 'TWO';
+    };
+    assert.strictEqual(await api.chooseProviderAccount(a, spec, 'oppo_game_account'), 'TWO');
+    assert.strictEqual(a.subaccountGroup.accounts.length, 2);
+    assert.strictEqual(a.subaccountGroup.parentName, '主账号');
+    context.emitDirectEvent = () => '';
+    await assert.rejects(api.chooseProviderAccount({targetSubaccount: true},
+      {...spec, accounts: [one]}, 'vivo_account'), error => error.code === 'ACCOUNT_MISMATCH');
+    context.chooseAccount = async (_a, presented) => {
+      assert.strictEqual(presented.accounts.length, 2);
+      return 'ONE';
+    };
+    assert.strictEqual(await api.chooseProviderAccount({}, spec, 'oppo_game_account'), 'ONE');
   }
 
   {
@@ -287,7 +369,7 @@ async function main() {
 
   assert(!/\.innerHTML\b/.test(source.slice(source.indexOf('function chooseAccount'), source.indexOf('function emitDirectEvent'))),
     'account selector must use textContent, not innerHTML');
-  console.log(JSON.stringify({ok: true, checks: 37}, null, 2));
+  console.log(JSON.stringify({ok: true, checks: 'OPPO/Vivo account selection, modal interaction, and exact-child shortcuts'}, null, 2));
 }
 
 main().catch(error => {

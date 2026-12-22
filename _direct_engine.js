@@ -1,6 +1,6 @@
 (() => {
   'use strict';
-const VERSION = '1.4.9';
+const VERSION = '1.5.0';
   const ORIGIN = 'https://web.sanguosha.com';
   if (location.origin !== ORIGIN || window.top !== window) return;
   const LOGIN_PAGE = ORIGIN + '/login/10th_client/index.html';
@@ -1966,18 +1966,75 @@ const VERSION = '1.4.9';
     current.reject(accountChoiceCancelled());
     return true;
   }
+  async function chooseProviderAccount(a, spec, stage) {
+    active(a);
+    const accounts = [...new Map(spec.accounts.map(option => [option.id, option])).values()];
+    assert(accounts.every(option => typeof option.id === 'string' && option.id.trim() && option.id.length <= 4096),
+      'ACCOUNT_CHOICE_INVALID', stage);
+    const parentId = typeof spec.parentId === 'string' && spec.parentId.length <= 4096 ? spec.parentId.trim() : '';
+    let id;
+    if (a.targetSubaccount) {
+      // Resolve the exact saved child against this authorization's live list.
+      // The host holds the profile metadata; the engine never falls back to a sibling.
+      id = emitDirectEvent({type: 'account-choice-target', provider: a.provider, parentId,
+        ids: accounts.map(option => option.id), clientToken: a.clientToken});
+      assert(accounts.some(option => option.id === id), 'ACCOUNT_MISMATCH', stage);
+    } else {
+      id = await chooseAccount(a, {...spec, accounts});
+    }
+    active(a);
+    if (parentId) a.subaccountGroup = {parentId, parentName: choiceText(spec.parentName, 64),
+      accounts: accounts.map(({id, name}) => ({id, name}))};
+    return id;
+  }
   function chooseAccount(a, spec) {
     active(a);
     const accounts = Array.isArray(spec?.accounts) ? spec.accounts : [];
     assert(accounts.length > 0, 'ACCOUNT_CHOICE_EMPTY', 'account_choice');
     if (accounts.length === 1) return Promise.resolve(accounts[0].id);
     dismissAccountChoice();
+    hideQR(a);
+    a.stage = 'account_choice';
+    emitDirectEvent({type: 'account-choice-open', provider: a.provider, clientToken: a.clientToken});
     return new Promise((resolve, reject) => {
       const host = document.createElement('div');
       host.id = 'jnd-account-choice';
       const root = host.attachShadow({mode: 'closed'});
       const style = document.createElement('style');
-      style.textContent = ':host{all:initial}.backdrop{position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;padding:24px;background:#11182799;font:14px/1.5 system-ui,-apple-system,"Microsoft YaHei",sans-serif;color:#172033}.panel{display:flex;flex-direction:column;width:min(440px,100%);max-height:min(76vh,620px);background:#f8f5ec;border:1px solid #bda874;border-radius:16px;box-shadow:0 24px 70px #0006;overflow:hidden}.head{padding:20px 20px 12px}.head h2{margin:0;font-size:18px;line-height:1.35;color:#2d2518}.head p{margin:8px 0 0;font-size:13px;color:#655b49}.list{display:grid;gap:8px;padding:4px 14px 14px;overflow:auto}.option{display:block;width:100%;padding:12px 14px;border:1px solid #d8cba9;border-radius:10px;background:#fffdf8;color:inherit;text-align:left;font:inherit;cursor:pointer}.option:hover{border-color:#a98e4f;background:#fff9e9}.option[aria-pressed="true"]{border-color:#8d6b24;background:#f4e5bd;box-shadow:0 0 0 2px #a98e4f44}.option:focus-visible,.actions button:focus-visible{outline:3px solid #5b7cfa99;outline-offset:2px}.row{display:flex;align-items:center;gap:8px}.name{flex:1;min-width:0;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.last{flex:none;padding:2px 7px;border-radius:999px;background:#e8dfc8;color:#685428;font-size:11px}.meta{display:block;margin-top:4px;color:#756b59;font-size:12px;overflow-wrap:anywhere}.actions{display:flex;justify-content:flex-end;gap:8px;padding:12px 14px 14px;border-top:1px solid #e3d8bd;background:#f3eddf}.actions button{padding:9px 16px;border:1px solid #b6a67e;border-radius:9px;background:#fff;color:#322a1c;font:inherit;cursor:pointer}.actions .primary{border-color:#8d6b24;background:#8d6b24;color:#fff}.actions button:disabled{opacity:.45;cursor:default}';
+      style.textContent = `
+        :host{all:initial;color-scheme:light dark;position:fixed;inset:0;z-index:2147483647;
+          --font:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+          --surface:rgba(28,28,30,.96);--text:#f5f5f7;--muted:#c7c7cc;--border:rgba(255,255,255,.16);
+          --field:rgba(255,255,255,.08);--hover:rgba(255,255,255,.14);--selected:rgba(10,132,255,.17);
+          --accent:#83bdff;--primary:#0064da;--focus:rgba(10,132,255,.65)}
+        @media(prefers-color-scheme:light){:host{--surface:rgba(250,250,252,.97);--text:#1d1d1f;
+          --muted:#5f5f64;--border:rgba(60,60,67,.16);--field:rgba(118,118,128,.09);
+          --hover:rgba(118,118,128,.15);--selected:rgba(0,100,218,.09);--accent:#005dcb}}
+        *{box-sizing:border-box}.backdrop{position:absolute;inset:0;display:grid;place-items:center;
+          padding:20px;background:rgba(0,0,0,.4);color:var(--text);font:13px/1.55 var(--font)}
+        .panel{display:flex;flex-direction:column;width:min(384px,100%);max-height:min(620px,calc(100vh - 40px));
+          max-height:min(620px,calc(100dvh - 40px));
+          padding:20px;background:var(--surface);border:1px solid var(--border);border-radius:24px;
+          box-shadow:0 26px 80px rgba(0,0,0,.36),0 2px 10px rgba(0,0,0,.16);
+          -webkit-backdrop-filter:blur(28px) saturate(180%);backdrop-filter:blur(28px) saturate(180%);
+          animation:jnd-choice-in 220ms cubic-bezier(.2,.8,.2,1)}
+        .head{text-align:center;padding:0 2px 13px}.head h2{margin:0;font-size:18px;line-height:1.35}
+        .head p{margin:7px 0 0;font-size:12px;color:var(--muted)}
+        .list{display:grid;gap:6px;padding:3px;min-height:0;overflow:auto;overscroll-behavior:contain}
+        button{border:1px solid var(--border);border-radius:12px;background:var(--field);color:var(--text);
+          font:inherit;cursor:pointer}button:hover{background:var(--hover)}
+        button:focus-visible{outline:2px solid var(--focus);outline-offset:1px}
+        .option{width:100%;min-height:42px;padding:9px 12px;text-align:left}
+        .option[aria-pressed="true"]{border-color:var(--accent);background:var(--selected)}
+        .row{display:flex;align-items:center;gap:8px}.name{flex:1;min-width:0;font-weight:650;overflow-wrap:anywhere}
+        .last{flex:none;max-width:45%;color:var(--muted);font-size:11px;text-align:right}
+        .meta{display:block;margin-top:3px;color:var(--muted);font-size:11px;overflow-wrap:anywhere}
+        .actions{display:flex;gap:8px;padding-top:14px}.actions button{flex:1;min-height:38px;padding:7px 12px;font-weight:650}
+        .actions .primary{border-color:transparent;background:var(--primary);color:#fff}
+        .actions button:disabled{opacity:.46;cursor:default}
+        @keyframes jnd-choice-in{from{opacity:0;transform:translateY(8px) scale(.97)}to{opacity:1;transform:none}}
+        @media(prefers-reduced-motion:reduce){.panel{animation:none}}
+      `;
       const backdrop = document.createElement('div'); backdrop.className = 'backdrop';
       const panel = document.createElement('section'); panel.className = 'panel';
       panel.setAttribute('role', 'dialog'); panel.setAttribute('aria-modal', 'true');
@@ -2037,9 +2094,9 @@ const VERSION = '1.4.9';
         try { previousFocus?.focus?.({preventScroll: true}); } catch (_) {}
       };
       const finish = id => {
-        if (settled) return;
+        if (settled || accountChoice?.attempt !== a) return;
         settled = true;
-        if (accountChoice?.attempt === a) accountChoice = null;
+        accountChoice = null;
         cleanup();
         setBrowserNotice(a, '已选择账号，正在继续登录…');
         a.stage = 'account_choice_selected';
@@ -2051,10 +2108,10 @@ const VERSION = '1.4.9';
         else dismissAccountChoice();
       };
       const onKeydown = event => {
-        if (event.key === 'Escape') { event.preventDefault(); cancelChoice(); return; }
+        if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); cancelChoice(); return; }
         const activeElement = root.activeElement;
         if (event.key === 'Tab') {
-          const focusable = [...buttons, continueButton, cancel].filter(node => !node.disabled);
+          const focusable = [...buttons, cancel, continueButton].filter(node => !node.disabled);
           const index = focusable.indexOf(activeElement);
           if (index < 0) { event.preventDefault(); focusable[event.shiftKey ? focusable.length - 1 : 0]?.focus(); }
           else if (event.shiftKey && index === 0) { event.preventDefault(); focusable.at(-1)?.focus(); }
@@ -2075,7 +2132,6 @@ const VERSION = '1.4.9';
       accountChoice = {attempt: a, cleanup, reject};
       window.addEventListener('keydown', onKeydown, true);
       (document.body || document.documentElement).append(host);
-      a.stage = 'account_choice';
       setBrowserNotice(a, choiceText(spec.notice, 180) || '检测到多个账号，请选择本次要登录的账号。');
       reportDiagnostic({level: 'info', stage: 'account_choice',
         message: '检测到多个可用账号，等待用户明确选择。', count: options.length});
@@ -3246,9 +3302,9 @@ const VERSION = '1.4.9';
   }
   async function vivoAccountChoice(a, value, realName) {
     const accounts = vivoAccountChoices(value, realName);
-    const uid = await chooseAccount(a, {title: '选择 Vivo 小号',
-      description: '同一 Vivo 账号下检测到多个可用小号。请选择本次要进入的小号，脚本不会替你猜测。',
-      notice: 'Vivo 账号有多个可用小号，请在页面弹窗中选择。', accounts});
+    const uid = await chooseProviderAccount(a, {parentId: value.data?.openId, parentName: value.data?.nickName, title: '选择 Vivo 小号',
+      description: '同一 Vivo 账号下检测到多个可用小号。请选择本次要进入的小号。',
+      notice: 'Vivo 账号有多个可用小号，请在页面弹窗中选择。', accounts}, 'vivo_account');
     active(a);
     const selected = accounts.find(account => account.id === uid);
     return {uid, name: selected?.name || ''};
@@ -3303,6 +3359,10 @@ const VERSION = '1.4.9';
     if (!a.vivo && !a.session) {
       if (a.mode === 'browser') {
         const result = await waitForVivoPage(a);
+        // Vivo's official webpage already performed the choice. Do not ask twice;
+        // only bind the returned child, and verify it if this was a targeted login.
+        if (a.targetSubaccount || result.openId) await chooseProviderAccount(a, {parentId: result.openId,
+          accounts: [{id: result.subOpenId, name: ''}]}, 'vivo_account');
         a.vivo = {uid: result.subOpenId, session: result.openToken,
           username: result.openId || result.subOpenId || ''};
       } else {
@@ -4604,13 +4664,13 @@ const VERSION = '1.4.9';
       return {id: ssoid, name, lastLogin,
         meta: [role && role !== name ? role : '', choiceIdSuffix(ssoid)].filter(Boolean).join(' · ')};
     });
-    return {token, accounts};
+    return {token, accounts, parentId: parent, parentName: choiceText(value.userDto?.nickName, 64)};
   }
   async function oppoGameCredentials(a, value) {
-    const {token, accounts} = oppoGameAccountChoices(value);
-    const ssoid = await chooseAccount(a, {title: '选择 OPPO 三国杀角色',
-      description: '同一 OPPO 账号下检测到多个可登录的三国杀角色。请选择本次要进入的角色，脚本不会替你猜测。',
-      notice: 'OPPO 账号有多个三国杀角色，请在页面弹窗中选择。', accounts});
+    const {token, accounts, parentId, parentName} = oppoGameAccountChoices(value);
+    const ssoid = await chooseProviderAccount(a, {parentId, parentName, title: '选择 OPPO 三国杀角色',
+      description: '同一 OPPO 账号下检测到多个可登录的三国杀角色。请选择本次要进入的角色。',
+      notice: 'OPPO 账号有多个三国杀角色，请在页面弹窗中选择。', accounts}, 'oppo_game_account');
     const selected = accounts.find(account => account.id === ssoid);
     active(a);
     assert(selected, 'OPPO_GAME_ACCOUNT_SELECTION_REQUIRED', 'oppo_game_account');
@@ -5199,6 +5259,7 @@ const VERSION = '1.4.9';
         type: 'ready', provider: a.provider, account: a.account || '',
         identityAccount: a.provider === 'xiaomi' ? (a.xiaomi?.uid || '') : '',
         subaccountId: subaccount.id,
+        subaccountGroup: a.subaccountGroup,
         nickname: a.provider === 'xiaomi' ? (a.xiaomi?.username || '') : subaccount.name,
         clientToken: a.clientToken
       }) || '';
@@ -5357,7 +5418,8 @@ const VERSION = '1.4.9';
     const clientToken = normalizeClientToken(options?.clientToken || random());
     const generation = ++runGeneration;
     activeRunGeneration = generation;
-    if (middle && (attempt?.provider || 'qq') === provider && attempt?.grant && Date.now() < attempt.grantExpires) {
+    if (middle && !options?.targetSubaccount && (attempt?.provider || 'qq') === provider &&
+      attempt?.grant && Date.now() < attempt.grantExpires) {
       middle.node.scrollIntoView({block: 'center'}); return;
     }
     busy = true; setProvidersBusy(true); ui.output.textContent = '';
@@ -5379,6 +5441,7 @@ const VERSION = '1.4.9';
       assert(!disposed, 'PAGE_CLOSED', 'setup');
       attempt = {state: requestedState || random(), provider, mode, device: random(), clientToken, generation,
         saveSession, profileId, __sgsProfileId: profileId,
+        targetSubaccount: !!profileId && options?.targetSubaccount === true && ['vivo', 'oppo'].includes(provider),
         expires: Date.now() + (mode === 'browser' ? 11 * 60 * 1000 : 10 * 60 * 1000),
         stage: 'setup', cookies: new Cookies(), requests: new Set()};
       if (provider === 'steam' && mode === 'qr') restoreSteamCheckpoint(attempt);

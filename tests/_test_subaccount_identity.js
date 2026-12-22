@@ -50,11 +50,13 @@ const context = {
 vm.createContext(context);
 const hostRuntime = [
   'stableDirectKey', 'stableDirectProfileKey', 'accountIdentityKey', 'sameAccountIdentity',
-  'directProfileBinding', 'createAccountStore'
+  'directProfileBinding', 'directSubaccountKey', 'directParentKey', 'directSubaccountTarget',
+  'saveDirectSubaccountGroup', 'accountBranches', 'createAccountStore'
 ].map(name => extract(hostSource, name)).join('\n');
 vm.runInContext(hostRuntime + '\nthis.api={' + [
   'stableDirectKey', 'stableDirectProfileKey', 'accountIdentityKey', 'sameAccountIdentity',
-  'directProfileBinding', 'createAccountStore'
+  'directProfileBinding', 'directSubaccountKey', 'directParentKey', 'directSubaccountTarget',
+  'saveDirectSubaccountGroup', 'accountBranches', 'createAccountStore'
 ].join(',') + '};', context);
 const api = context.api;
 
@@ -74,6 +76,37 @@ function storage() {
 }
 
 function main() {
+  const original = context.accounts;
+  const db = storage();
+  const book = api.createAccountStore(db, () => 100, () => 'window-key', 'oppo');
+  context.accounts = book;
+  context.saveLoginInfoEnabled = () => true;
+  const parentId = 'PRIVATE-OWNER';
+  const parentKey = api.directParentKey(parentId);
+  const ownerEvent = {parentId, parentName: '主账号', accounts: [
+    {id: 'CHILD-A', name: '大号'}, {id: 'CHILD-B', name: '小号', token: 'DO-NOT-SAVE'}
+  ]};
+  const a = api.directSubaccountKey('CHILD-A'), b = api.directSubaccountKey('CHILD-B');
+  const selected = book.register({id: 'oppo:sub:' + a, providerKey: a, nickname: '大号'});
+  api.saveDirectSubaccountGroup(selected, ownerEvent, {loginOptionId: 'oppo-qr', provider: 'oppo'});
+  const sibling = book.get('oppo:sub:' + b, 'oppo');
+  assert(sibling, 'authorized list should discover other eligible children');
+  assert.strictEqual(sibling.parentKey, parentKey);
+  assert.strictEqual(sibling.lastAuthorizedAt, undefined, 'discovered child is not an authorized session');
+  assert(!JSON.stringify([...db.values]).includes('PRIVATE-OWNER'));
+  assert(!JSON.stringify([...db.values]).includes('DO-NOT-SAVE'));
+  assert(!JSON.stringify([...db.values]).includes('CHILD-B'));
+  const branches = api.accountBranches(book.profiles().map(profile => ({profile})));
+  assert.strictEqual(branches.length, 1);
+  assert.strictEqual(branches[0].items.length, 2);
+  assert.strictEqual(api.directSubaccountTarget({parentId, ids: ['CHILD-A', 'CHILD-B']}, sibling), 'CHILD-B');
+  assert.strictEqual(api.directSubaccountTarget({parentId, ids: ['CHILD-A']}, sibling), '');
+  assert.strictEqual(api.directSubaccountTarget({parentId: 'DIFFERENT', ids: ['CHILD-B']}, sibling), '');
+  context.saveLoginInfoEnabled = () => false;
+  api.saveDirectSubaccountGroup(selected, {...ownerEvent, accounts: [...ownerEvent.accounts, {id: 'UNSAVED', name: '不保存'}]}, {});
+  assert.strictEqual(book.profiles().length, 2);
+  context.accounts = original;
+
   const first = api.directProfileBinding({subaccountId: 'OPPO-SUB-FIRST'}, 'SAME-GRANT');
   const second = api.directProfileBinding({subaccountId: 'OPPO-SUB-SECOND'}, 'SAME-GRANT');
   assert(!first.conflict && !second.conflict);

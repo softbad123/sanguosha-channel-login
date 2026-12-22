@@ -30,6 +30,8 @@ vm.runInContext(['liveAccountLabel', 'profileLiveState', 'profileZone', 'profile
 
 const now = Date.UTC(2026, 9, 20, 12, 34);
 const time = sandbox.shortLoginTime(now);
+assert.strictEqual(sandbox.shortLoginTime(0), '', 'a discovered child has no login time');
+assert.strictEqual(sandbox.shortLoginTime(null), '', 'a missing timestamp must not display Jan 1');
 const base = {id: 'wegame:demo', channelId: 'wegame', lastLoginAt: now, lastAuthorizedAt: now - 1000};
 const cases = {
   full: sandbox.profileListText({...base, roleId: '778899', zoneNote: '微信区'}, '主账号'),
