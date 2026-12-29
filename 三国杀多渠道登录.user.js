@@ -2441,6 +2441,7 @@ const ChannelCore = (() => {
   let pendingGameEntryNotice = null;
   let gameLoginWatchTimer = 0, gameLoginWatchDeadline = 0, gameLoginAutoCollapsed = false;
   const loginOptionButtons = [];
+  let wegameQuickLogin = null;
   let channelSelect, channelBadge, addAccountButton, switchAccountButton;
   let consumedLaunch = false;
   let panelHost = null;
@@ -3627,13 +3628,14 @@ const ChannelCore = (() => {
   const validTime = expires => typeof expires === 'number' && expires > Date.now() && expires <= Date.now() + 11 * 60 * 1000;
   function statusLevel(text) {
     if (/失败|错误码|未完成|超时|异常|不一致|未能|拦截|无效|过期|未取得|不是本次|不正确|格式错误|缺少|启动偏晚|无法/.test(text)) return 'error';
-    if (/取消|仍有响应|断开|掉线|游戏已更新|已清除/.test(text)) return 'warning';
+    if (/取消|仍有响应|断开|掉线|游戏已更新|已清除|失效|未获通过/.test(text)) return 'warning';
     if (/正在|等待|请在.*(授权|登录)|请.*完成授权/.test(text)) return 'progress';
     if (/已收到|成功|准备完成|已是最新|已保存|已复制|已移除|已绑定|已打开|已自动折叠|已清空/.test(text)) return 'success';
     return 'info';
   }
   function renderStatus() {
-    if (statusNode) statusNode.textContent = stateText;
+    const text = stateText === '选择登录方式。' && wegameQuickLogin ? wegameQuickLogin.hint() : stateText;
+    if (statusNode && statusNode.textContent !== text) statusNode.textContent = text;
     const level = !isBrowserChannel && stateText === CHANNEL.reason ? 'warning' : statusLevel(stateText);
     if (statusCard) statusCard.className = 'status-card ' + level;
     if (statusCaption) statusCaption.textContent = {info: '准备就绪', progress: '正在处理', success: '操作完成', error: '遇到问题', warning: '操作提示'}[level];
@@ -4069,7 +4071,8 @@ const ChannelCore = (() => {
           const existing = profileById(binding.id, CHANNEL.id);
           const parentKey = ownedSubaccountFlow ? directParentKey(event.subaccountGroup?.parentId) : '';
           if (binding.conflict || (parentKey && existing?.parentKey && existing.parentKey !== parentKey)) {
-            status('授权账号与所选账号不一致，已停止接入。请先切换' + CHANNEL.name + '账号再重试。');
+            active.identityError = '授权账号与所选账号不一致，已停止接入。请先切换' + CHANNEL.name + '账号再重试。';
+            status(active.identityError);
             // Stop the engine before it can fall back to a stale preselected
             // profile and persist the mismatched sibling subaccount.
             try { directApi()?.cancel?.(eventToken, 'account_mismatch'); } catch (_) {}
@@ -4329,7 +4332,7 @@ const ChannelCore = (() => {
       if (!response || !validTime(response.expires)) return;
       finish(response.focused ? '已返回原账号窗口。' : '原窗口已收到请求，但浏览器没有切换焦点。请从浏览器标签或任务栏切到原窗口；新版创建的账号窗口可直接返回。');
     });
-    const timer = setTimeout(() => finish('未能定位原窗口。若它已关闭或掉线，可选择登录方式重新授权。'), 2000);
+    const timer = setTimeout(() => finish('未能切换窗口，请从标签栏查看游戏。原窗口已关闭时，稍后可重试直登。'), 2000);
     for (const record of live) if (record.instance) GM_setValue(PREFIX + 'focus:' + record.instance, {expires: Date.now() + 10000, reply: nonce});
     status('正在请求原账号窗口显示…');
   }
@@ -4410,6 +4413,124 @@ const ChannelCore = (() => {
     const option = preferredLoginOption(profile);
     return option?.label || profile?.lastLoginMethod || '尚未记录';
   }
+  // AccountStore returns the most recent profiles first. Use only the
+  // engine's yes/no lookup here. A display record alone cannot log in.
+  function wegameChoices(profiles, api) {
+    if (typeof api?.hasSession !== 'function') return [];
+    const choices = [];
+    for (const profile of profiles) {
+      if (profile.channelId !== 'wegame' || !profile.id) continue;
+      const preferred = preferredLoginOption(profile);
+      const options = [preferred, ...CHANNEL.loginOptions.filter(item => item.id !== preferred?.id)];
+      for (const option of options) {
+        const provider = option?.provider;
+        if (!['qq', 'wx'].includes(provider)) continue;
+        let saved = false;
+        try { saved = api.hasSession(provider, profile.id); } catch (_) {}
+        if (!saved) continue;
+        const name = profile.alias || profile.roleName || ('账号尾号 ' + profile.id.slice(-4));
+        const source = provider === 'qq' ? 'QQ' : '微信';
+        choices.push({key: provider + ':' + profile.id, profile, provider, option, name, source});
+      }
+    }
+    const labels = new Set(), duplicates = new Set();
+    for (const {provider, name} of choices) {
+      const label = provider + ':' + name;
+      if (labels.has(label)) duplicates.add(label);
+      labels.add(label);
+    }
+    for (const item of choices) {
+      if (duplicates.has(item.provider + ':' + item.name)) item.name += ' · ' + item.profile.id.slice(-4);
+    }
+    return choices;
+  }
+  function createWeGameQuickLogin(view, switchView) {
+    const row = document.createElement('div'); row.className = 'quick-login'; row.hidden = true;
+    const info = document.createElement('div'); info.className = 'quick-info';
+    const caption = document.createElement('small');
+    const name = document.createElement('strong');
+    const picker = document.createElement('select'); picker.className = 'channel-select';
+    picker.setAttribute('aria-label', '选择已保存的 WeGame 账号和登录方式');
+    const action = document.createElement('button'); action.type = 'button';
+    info.append(caption, name, picker); row.append(info, action); view.appendChild(row);
+    let selectedKey = '', current = null, listKey = '';
+    const rejected = new Set();
+    function hint() {
+      if (!current) return '扫码登录并勾选保存，下次可一键登录。';
+      if (current.live) return '该账号已有游戏窗口，可直接切回。';
+      if (current.reauth) return '请用原来的账号重新扫码确认。';
+      return picker.hidden ? '直接登录上次的账号，换号时再扫码。' : '选择已保存的账号，点击「一键登录」。';
+    }
+    function render(profiles) {
+      const choices = wegameChoices(profiles, directApi());
+      const choice = choices.find(item => item.key === selectedKey) || choices[0];
+      for (const key of rejected) if (!choices.some(item => item.key === key)) rejected.delete(key);
+      row.hidden = !choice;
+      view.classList.toggle('has-quick-login', !!choice);
+      for (const {button, option} of loginOptionButtons) {
+        button.classList.toggle('secondary', !!choice);
+        button.textContent = choice ? (option.provider === 'qq' ? 'QQ' : '微信') + ' 扫码换号' : option.label;
+        button.title = choice ? '重新扫码登录其他账号，保留已保存的账号' : option.hint;
+      }
+      if (!choice) {
+        current = null; selectedKey = '';
+        name.textContent = name.title = listKey = '';
+        picker.replaceChildren(); picker.onchange = null;
+        if (stateText === '选择登录方式。') renderStatus();
+        return;
+      }
+      selectedKey = choice.key;
+      const live = accounts.live(choice.profile.id, instanceId, 'wegame').some(item => activePhases.includes(item.phase));
+      const reauth = rejected.has(choice.key);
+      current = {...choice, live, reauth};
+      const multiple = choices.length > 1;
+      const recent = choice.provider === savedLoginProvider(choice.profile) && shortLoginTime(choice.profile.lastLoginAt);
+      caption.textContent = live ? '游戏窗口已打开' : reauth ? '需要重新授权'
+        : recent ? '上次登录 ' + recent : '本机已保存';
+      name.hidden = multiple; picker.hidden = !multiple;
+      name.textContent = choice.name + ' · ' + choice.source;
+      name.title = name.textContent;
+      if (multiple) {
+        const nextKey = JSON.stringify(choices.map(item => [item.key, item.name]));
+        if (nextKey !== listKey) {
+          listKey = nextKey;
+          picker.replaceChildren(...choices.map((item, index) => {
+            const option = document.createElement('option');
+            option.textContent = item.source + ' · ' + item.name;
+            option.value = String(index);
+            return option;
+          }));
+          picker.onchange = () => {
+            selectedKey = choices[picker.selectedIndex]?.key || '';
+            stateText = '选择登录方式。';
+            renderAccounts(true);
+          };
+        }
+        picker.selectedIndex = choices.indexOf(choice);
+      }
+      picker.disabled = !!active;
+      action.disabled = !!active || entryError;
+      action.textContent = active?.resume ? '登录中…' : live ? '返回已有窗口' : reauth ? '重新扫码' : '一键登录';
+      action.title = live ? '尝试切回该账号的窗口，避免重复登录'
+        : reauth ? '请用原来的' + choice.source + '账号扫码确认' : '使用本机保存的' + choice.source + '登录状态进入游戏';
+      if (stateText === '选择登录方式。') renderStatus();
+    }
+    action.onclick = () => {
+      if (!current || active || entryError) return;
+      const profile = accounts.get(current.profile.id, 'wegame');
+      if (!profile || !wegameChoices([profile], directApi()).some(item => item.key === current.key)) {
+        renderAccounts(true);
+        return status('登录记录已更新，请确认账号后重试。');
+      }
+      return openAccountWindow(profile, current);
+    };
+    function requireScan(profileId, provider) {
+      selectedKey = provider + ':' + profileId;
+      rejected.add(selectedKey);
+      switchView('login');
+    }
+    return {render, hint, requireScan, visible: () => !row.hidden};
+  }
   function revealLoginOptions() {
     if (!panelContent || !loginOptionsNode) return;
     const optionRect = loginOptionsNode.getBoundingClientRect();
@@ -4426,11 +4547,16 @@ const ChannelCore = (() => {
     }
   }
   function startAccountInCurrentWindow(profile, options = {}) {
-    const option = preferredLoginOption(profile);
+    const option = options.shortcut?.option || preferredLoginOption(profile);
     if (!option) return status('已绑定所选账号，但当前渠道没有可用的浏览器登录方式。');
     showPanel();
     revealLoginOptions();
-    return beginSavedLogin(profile, {force: !!options.force, automatic: !!options.automatic});
+    if (options.shortcut?.reauth) {
+      if (!bindProfileToCurrentWindow(profile, true)) return false;
+      return beginOption(option, {profileId: profile.id});
+    }
+    return beginSavedLogin(profile, {force: !!options.force, automatic: !!options.automatic,
+      optionId: option.id, exactProvider: !!options.shortcut});
   }
   function resumePendingAutoLogin() {
     const pending = pendingAutoLogin;
@@ -4473,8 +4599,9 @@ const ChannelCore = (() => {
     child.location.replace(LOGIN_PAGE + '#' + WINDOW_FRAGMENT + '=' + nonce);
     status('账号窗口已打开；请在新窗口完成' + CHANNEL.name + '官方授权。');
   }
-  function openAccountWindow(target = null) {
+  function openAccountWindow(target = null, shortcut = null) {
     if (!isBrowserChannel) return status(CHANNEL.reason);
+    if (active) return status('已有登录流程正在进行，请先完成或取消。');
     const profile = target && typeof target === 'object' ? target
       : target ? accounts.get(String(target), selectedProfileChannelId) : null;
     if (profile && profile.channelId !== CHANNEL.id) {
@@ -4486,7 +4613,7 @@ const ChannelCore = (() => {
     const id = profile?.id || null;
     if (id && !profile) return status('该账号记录已移除，请刷新账号列表。');
     if (id) {
-      if ((currentProfileId || expectedProfileId) === id) {
+      if ((currentProfileId || expectedProfileId) === id && (!shortcut || consumedLaunch)) {
         showPanel();
         if (!consumedLaunch || ['waiting', 'loading', 'failed', 'disconnected'].includes(accountPhase)) {
           return startAccountInCurrentWindow(profile, {force: true});
@@ -4499,12 +4626,18 @@ const ChannelCore = (() => {
         const held = findOwnedWindow(profile);
         if (held) return focusOwnedWindow(held);
         // An unrelated/old window cannot always be activated by a userscript. Never flash a blank window as a probe.
-        if (!live.some(record => record.ownerName && record.ownerName === window.name)) return requestExistingWindow(live);
+        if (shortcut || !live.some(record => record.ownerName && record.ownerName === window.name)) {
+          return requestExistingWindow(live.filter(item => activePhases.includes(item.phase)));
+        }
+      }
+      if (shortcut?.live) {
+        renderAccounts(true);
+        return status('原窗口已关闭，请再次点击「一键登录」。');
       }
       // This is an explicit account-management action. It must replace the
       // current account binding instead of silently refusing because another
       // account was used earlier in this tab.
-      return startAccountInCurrentWindow(profile, {force: true});
+      return startAccountInCurrentWindow(profile, {force: true, shortcut});
     }
     if (consumedLaunch && !['failed', 'disconnected'].includes(accountPhase)) return openNewAccountWindow();
     prepareCurrentWindowForNewAccount();
@@ -4532,6 +4665,7 @@ const ChannelCore = (() => {
   function renderAccounts(force = false) {
     if (!accountsView || !accounts) return;
     const profiles = accounts.profiles(true);
+    wegameQuickLogin?.render(profiles);
     const channelCount = new Set(profiles.map(profile => profile.channelId)).size;
     if (accountCountNode) {
       accountCountNode.textContent = profiles.length + ' 个账号';
@@ -4748,6 +4882,7 @@ const ChannelCore = (() => {
   }
   function busy(value) {
     if (channelSelect) channelSelect.disabled = value;
+    if (saveLoginToggle) saveLoginToggle.disabled = value;
     for (const item of loginOptionButtons) item.button.disabled = value || !isBrowserChannel || item.option.kind === 'disabled';
     if (!loginOptionButtons.length) {
       if (loginButton) loginButton.disabled = true;
@@ -4828,6 +4963,20 @@ const ChannelCore = (() => {
     // option so account restoration always looks up the provider-keyed record.
     return String((option ? directProvider(option) : '') || hint.provider || profile?.lastLoginProvider || CHANNEL.id);
   }
+  function wegameRestoreFailure(error, profileId, provider) {
+    const code = String(error?.code || error?.message || '');
+    if (code === 'ACCOUNT_MISMATCH') return '返回的账号与所选账号不一致，已停止登录。请核对账号。';
+    if (['NETWORK_ERROR', 'REQUEST_TIMEOUT', 'OTHER_TAB_ACTIVE', 'LOGIN_CANCELLED'].includes(code)) {
+      return directErrorText(error);
+    }
+    const expired = /^SAVED_SESSION_(EXPIRED|INVALID|NOT_FOUND)$/.test(code);
+    const refused = /^OFFICIAL_REJECTED_/.test(code) &&
+      ['sgs_grant', 'sgs_session', 'channel_restore', 'channel'].includes(error.stage);
+    if (!expired && !refused) return '';
+    wegameQuickLogin.requireScan(profileId, provider);
+    return (expired ? '本机登录状态已失效' : '本次直登未获通过') +
+      '，请用原来的' + (provider === 'qq' ? ' QQ ' : '微信') + '账号重新扫码。';
+  }
   async function beginSavedLogin(profile, options = {}) {
     if (active) return status('已有登录流程正在进行，请先完成或取消。');
     if (!isBrowserChannel || !profile) return status('所选账号当前不可直接登录。');
@@ -4856,6 +5005,7 @@ const ChannelCore = (() => {
       status('正在恢复' + accounts.label(profile) + '的本地官方登录状态…');
       markDiagnosticStage('resume_session');
       const resumed = await api.resume({profileId: profile.id, provider, required: true,
+        exactProvider: options.exactProvider === true,
         clientToken: context.clientToken, traceId: context.traceId, saveSession: saveLoginInfoEnabled()});
       if (context.controller.signal.aborted) throw new Error('已取消');
       if (!resumed) throw new Error('SAVED_SESSION_NOT_FOUND');
@@ -4891,8 +5041,10 @@ const ChannelCore = (() => {
         const directFailure = {code: error?.code, stage: error?.stage,
           reauthRequired: !!error?.reauthRequired, message};
         setLoginPanelCollapsed(false);
-        status(directFailure.reauthRequired || /^SAVED_SESSION_/.test(message) || /^本机没有可用/.test(message)
-          ? directErrorText(directFailure) : (message || '账号直登未完成，请重新验证一次。'));
+        const hint = CHANNEL.id === 'wegame' && wegameQuickLogin && !context.entered &&
+          wegameRestoreFailure(context.directError || directFailure, profile.id, provider);
+        status(hint || (directFailure.reauthRequired || /^SAVED_SESSION_/.test(message) || /^本机没有可用/.test(message)
+          ? directErrorText(directFailure) : (message || '账号直登未完成，请重新验证一次。')));
         revealLoginOptions();
         if (!context.controller.signal.aborted && profile.providerKey && ['oppo', 'vivo'].includes(provider) &&
           (error?.reauthRequired || /^SAVED_SESSION_(?:NOT_FOUND|EXPIRED|INVALID)$/.test(error?.code || ''))) {
@@ -5068,8 +5220,8 @@ const ChannelCore = (() => {
       });
       if (active === context) {
         setLoginPanelCollapsed(false);
-        status(context.popupClosed ? '已关闭' + CHANNEL.name + '官方登录窗口，本次登录已取消；可重新选择登录方式。'
-          : error?.code ? directErrorText(error) : error instanceof Error ? error.message : directErrorText(error));
+        status(context.identityError || (context.popupClosed ? '已关闭' + CHANNEL.name + '官方登录窗口，本次登录已取消；可重新选择登录方式。'
+          : error?.code ? directErrorText(error) : error instanceof Error ? error.message : directErrorText(error)));
       }
     } finally {
       if (context.popupWatch) clearInterval(context.popupWatch);
@@ -5353,6 +5505,20 @@ const ChannelCore = (() => {
         .channel-select optgroup{color:#6e6e73;background-color:#f2f2f7;font-weight:650}
         .channel-select option:checked{color:#fff;background-color:#007aff}
         .channel-select:disabled{opacity:.5;cursor:default}
+        .has-quick-login .channel-card{display:flex;align-items:center;gap:12px;margin-bottom:7px;padding:0;border:0;background:none}
+        .has-quick-login .channel-head{flex:none;margin:0 0 0 4px}
+        .has-quick-login .channel-badge{display:none}
+        .has-quick-login .channel-select{min-width:0;padding-block:6px}
+        .quick-login{display:flex;align-items:center;gap:8px;margin-bottom:7px;padding:9px 10px;border:1px solid rgba(10,132,255,.32);border-radius:14px;background:rgba(10,132,255,.09)}
+        .quick-info{flex:1;min-width:0}
+        .quick-info small,.quick-info strong{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+        .quick-info small{color:var(--text-secondary);font-size:10px;font-variant-numeric:tabular-nums;margin-bottom:2px}
+        .quick-info strong{font-size:14px;font-weight:650}
+        .quick-info .channel-select{font-size:12px;padding:4px 24px 4px 7px;background-position:right 7px center;border-radius:8px;text-overflow:ellipsis}
+        .quick-login button{flex:none;min-width:100px;padding:8px 12px;font-size:13px;background:#0561d2}
+        .quick-login button:hover{background:#0055bf}
+        .quick-login button:active{background:#00449e}
+        .has-quick-login .cancel-login{margin:0 0 7px}
         .login-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px}.login-grid button{font-size:12px;min-height:36px;line-height:1.3}.login-grid>button:last-child:nth-child(odd),.login-grid .full{grid-column:1/-1}.login-grid .secondary{background:var(--field-strong);color:var(--text);border-color:var(--separator);box-shadow:none}.login-grid .secondary:hover{background:var(--field-strong);filter:brightness(1.08)}.login-grid .secondary:active{background:var(--field-strong);filter:brightness(.94)}
         .login-hint{display:block;margin:7px 1px 11px;font-size:10px;line-height:1.65;color:var(--text-tertiary)}.retry-login{width:100%;margin-bottom:8px}
         .qr-overlay{position:fixed;inset:0;z-index:40;display:grid;place-items:center;padding:20px;background:rgba(0,0,0,.48);-webkit-backdrop-filter:blur(4px);backdrop-filter:blur(4px)}.qr-overlay[hidden]{display:none!important}
@@ -5548,6 +5714,12 @@ const ChannelCore = (() => {
       ].filter(Boolean).join('\n');
       channelCard.title = channelFacts; channelLabel.title = channelFacts;
       channelBadge.title = channelFacts; channelSelect.title = channelFacts;
+      if (CHANNEL.id === 'wegame' && isOfficialLoginPage()) {
+        wegameQuickLogin = createWeGameQuickLogin(loginView, switchView);
+        // The host may be mounted on the first body mutation. The engine
+        // publishes its API on DOMContentLoaded, after the first render.
+        window.addEventListener('DOMContentLoaded', () => renderAccounts(true), {once: true});
+      }
       const saveLoginRow = document.createElement('label'); saveLoginRow.className = 'save-login';
       saveLoginToggle = document.createElement('input'); saveLoginToggle.type = 'checkbox';
       saveLoginToggle.id = 'sgs-save-login-info'; saveLoginToggle.checked = saveLoginInfoEnabled();
@@ -5590,6 +5762,7 @@ const ChannelCore = (() => {
       };
       syncLoginPageAutoExpand(); loginView.appendChild(autoExpandRow);
       loginOptionsNode = document.createElement('div'); loginOptionsNode.className = 'login-grid'; loginView.appendChild(loginOptionsNode);
+      if (wegameQuickLogin) loginView.insertBefore(loginOptionsNode, saveLoginRow);
       const options = CHANNEL.loginOptions.length ? CHANNEL.loginOptions
         : [{id: 'unavailable', label: '当前渠道暂不可用', kind: 'disabled', hint: CHANNEL.reason}];
       for (const option of options) {
@@ -5598,7 +5771,10 @@ const ChannelCore = (() => {
         button.title = option.hint || option.label;
         if (['portal', 'official', 'external', 'disabled'].includes(option.kind)) button.className = 'secondary';
         if (option.kind === 'disabled') button.disabled = true;
-        button.onclick = () => beginOption(option);
+        button.onclick = () => {
+          if (!active && !entryError && wegameQuickLogin?.visible()) prepareCurrentWindowForNewAccount();
+          return beginOption(option);
+        };
         loginOptionsNode.appendChild(button);
         loginOptionButtons.push({button, option});
       }
@@ -5741,6 +5917,7 @@ const ChannelCore = (() => {
         closeLoginPopup(active);
         if (direct) { try { directApi()?.cancel(active?.clientToken); } catch (_) {} }
       }; loginView.appendChild(cancelButton);
+      if (wegameQuickLogin) loginView.insertBefore(cancelButton, saveLoginRow);
       const diagnostics = document.createElement('section'); diagnostics.className = 'section-card diagnostics-card';
       const label = document.createElement('div'); label.className = 'section-heading'; diagnostics.appendChild(label);
       const recordTitle = document.createElement('span'); recordTitle.className = 'section-title'; recordTitle.textContent = '运行记录'; label.appendChild(recordTitle);
@@ -10798,7 +10975,7 @@ const VERSION = '1.5.0';
       ? options.traceId : random().slice(0, 16);
     diagnosticProvider = provider;
     let saved = savedSession(provider, profileId);
-    if (!saved && profileId) {
+    if (!saved && profileId && options.exactProvider !== true) {
       saved = sessionRecords().map(item => item.record)
         .filter(record => record.profileId === profileId)
         .sort((left, right) => Number(right.updated || 0) - Number(left.updated || 0))[0] || null;
@@ -11075,7 +11252,7 @@ const VERSION = '1.5.0';
       wasUnity: box.classList.contains('login-box-unity')};
     box.classList.remove('login-box-unity');
     box.classList.add('jnd-wg-active'); box.append(node);
-    a.stage = 'ready'; ui.output.textContent = '扫码成功';
+    a.stage = 'ready'; ui.output.textContent = a.restored ? '登录状态已恢复' : '扫码成功';
     let returnedProfileId = '';
     try {
       const subaccount = selectedSubaccount(a);
@@ -11236,7 +11413,9 @@ const VERSION = '1.5.0';
     diagnosticTraceId = typeof options?.traceId === 'string' && /^[A-Za-z0-9._:-]{1,80}$/.test(options.traceId)
       ? options.traceId : random().slice(0, 16);
     diagnosticProvider = provider;
-    const profileId = sessionText(options?.profileId, 256);
+    // A fresh WeGame scan may belong to a different account. Allocate the
+    // handoff id normally, but only bind a profile after the host accepts it.
+    const profileId = ['qq', 'wx'].includes(provider) ? '' : sessionText(options?.profileId, 256);
     if (profileId) assert(SESSION_PROFILE_PATTERN.test(profileId), 'PROFILE_ID_INVALID', 'setup');
     const saveSession = options?.saveSession !== false;
     const clientToken = normalizeClientToken(options?.clientToken || random());
@@ -11412,6 +11591,7 @@ const VERSION = '1.5.0';
       const humanText = () => {
         if (microError) return humanError(microError.code);
         if (!attempt) return '';
+        if (attempt.restored) return attempt.stage === 'ready' ? '登录状态已恢复，正在进入游戏' : '正在恢复登录状态…';
         if (attempt.stage === 'ready') return attempt.mode === 'browser' ? '官方网页登录成功，正在进入游戏' : '扫码成功，正在进入游戏';
         if (attempt.mode === 'browser') return attempt.browserNotice || '请在官方登录窗口完成登录，完成后会自动继续';
         if (attempt.browserNotice) return attempt.browserNotice;

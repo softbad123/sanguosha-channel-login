@@ -99,8 +99,11 @@ async function waitFor(predicate, label) {
 (async () => {
   const wxRun = context.__start('wx', {clientToken: wxToken});
   await waitFor(() => blocked.some(item => item.provider === 'wx'), 'WeChat start');
-  const qqRun = context.__start('qq', {clientToken: qqToken});
+  const qqRun = context.__start('qq', {clientToken: qqToken, profileId: 'wegame:previous'});
   await waitFor(() => blocked.some(item => item.provider === 'qq'), 'QQ start');
+  if (context.attempt.profileId || context.attempt.__sgsProfileId) {
+    throw new Error('a fresh QQ scan must not write to a previous profile before identity confirmation');
+  }
 
   const wxFlow = blocked.find(item => item.provider === 'wx');
   wxFlow.reject(Object.assign(new Error('WX_SUPERSEDED'), {stage: 'wx_oauth'}));

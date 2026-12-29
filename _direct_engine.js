@@ -4974,7 +4974,7 @@ const VERSION = '1.5.0';
       ? options.traceId : random().slice(0, 16);
     diagnosticProvider = provider;
     let saved = savedSession(provider, profileId);
-    if (!saved && profileId) {
+    if (!saved && profileId && options.exactProvider !== true) {
       saved = sessionRecords().map(item => item.record)
         .filter(record => record.profileId === profileId)
         .sort((left, right) => Number(right.updated || 0) - Number(left.updated || 0))[0] || null;
@@ -5251,7 +5251,7 @@ const VERSION = '1.5.0';
       wasUnity: box.classList.contains('login-box-unity')};
     box.classList.remove('login-box-unity');
     box.classList.add('jnd-wg-active'); box.append(node);
-    a.stage = 'ready'; ui.output.textContent = '扫码成功';
+    a.stage = 'ready'; ui.output.textContent = a.restored ? '登录状态已恢复' : '扫码成功';
     let returnedProfileId = '';
     try {
       const subaccount = selectedSubaccount(a);
@@ -5412,7 +5412,9 @@ const VERSION = '1.5.0';
     diagnosticTraceId = typeof options?.traceId === 'string' && /^[A-Za-z0-9._:-]{1,80}$/.test(options.traceId)
       ? options.traceId : random().slice(0, 16);
     diagnosticProvider = provider;
-    const profileId = sessionText(options?.profileId, 256);
+    // A fresh WeGame scan may belong to a different account. Allocate the
+    // handoff id normally, but only bind a profile after the host accepts it.
+    const profileId = ['qq', 'wx'].includes(provider) ? '' : sessionText(options?.profileId, 256);
     if (profileId) assert(SESSION_PROFILE_PATTERN.test(profileId), 'PROFILE_ID_INVALID', 'setup');
     const saveSession = options?.saveSession !== false;
     const clientToken = normalizeClientToken(options?.clientToken || random());
@@ -5588,6 +5590,7 @@ const VERSION = '1.5.0';
       const humanText = () => {
         if (microError) return humanError(microError.code);
         if (!attempt) return '';
+        if (attempt.restored) return attempt.stage === 'ready' ? '登录状态已恢复，正在进入游戏' : '正在恢复登录状态…';
         if (attempt.stage === 'ready') return attempt.mode === 'browser' ? '官方网页登录成功，正在进入游戏' : '扫码成功，正在进入游戏';
         if (attempt.mode === 'browser') return attempt.browserNotice || '请在官方登录窗口完成登录，完成后会自动继续';
         if (attempt.browserNotice) return attempt.browserNotice;
