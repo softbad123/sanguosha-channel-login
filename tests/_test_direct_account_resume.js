@@ -258,6 +258,11 @@ async function callResume(harness, profileId, provider) {
   const fallbackOk = fallbackRun.result === true && fallbackRun.error === '' &&
     fallback.harness.calls.some(call => call.stage === 'sgs_session') &&
     fallback.harness.remembered.some(item => item.provider === 'wx' && item.session === 'fresh-session');
+  const exact = wegameHarness('wx');
+  await require('assert').rejects(exact.harness.context.resume({
+    profileId: exact.profileId, provider: 'qq', required: true, exactProvider: true
+  }), /SAVED_SESSION_NOT_FOUND/);
+  assert(!exact.harness.calls.length, 'quick login must not silently switch from QQ to WeChat');
 
   const migratedSteam = steamHarness({withoutRetainedUntil: true});
   const migratedSteamRun = await callResume(migratedSteam.harness, migratedSteam.profileId, 'steam');
